@@ -61,7 +61,10 @@ export function StatusBar({
                 {result.total_rows !== null && result.total_rows !== undefined
                   ? t(result.total_rows_estimated ? "status.rowsOfTotalEst" : "status.rowsOfTotal", {
                       count: formatRowCount(result.row_count),
-                      total: formatRowCount(result.total_rows),
+                      // "+" — the count was capped, so this is a floor.
+                      total:
+                        formatRowCount(result.total_rows) +
+                        (result.total_rows_at_least ? "+" : ""),
                     })
                   : t("status.rows", { count: formatRowCount(result.row_count) })}
               </span>

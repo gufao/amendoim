@@ -50,6 +50,8 @@ export interface QueryResult {
   row_count: number;
   total_rows: number | null;
   total_rows_estimated: boolean;
+  /** `total_rows` is a floor, not the real total — render it as "N+". */
+  total_rows_at_least: boolean;
   execution_time_ms: number;
   affected_rows: number | null;
 }
@@ -103,8 +105,14 @@ export const executeQuery = (
   sql: string,
   limit?: number,
   offset?: number,
-  readOnly?: boolean
-) => invoke<QueryResult>("execute_query", { sql, limit, offset, readOnly });
+  readOnly?: boolean,
+  /**
+   * `statement_timeout` for this query, in ms. Only for queries the app runs on
+   * its own initiative — the user can't see or cancel those, so they need a
+   * bound the user's own queries don't.
+   */
+  timeoutMs?: number
+) => invoke<QueryResult>("execute_query", { sql, limit, offset, readOnly, timeoutMs });
 
 export const previewTable = (schema: string, table: string, limit?: number, offset?: number) =>
   invoke<QueryResult>("preview_table", { schema, table, limit, offset });

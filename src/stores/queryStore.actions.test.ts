@@ -29,13 +29,21 @@ const apiMock = api as unknown as {
   previewTable: ReturnType<typeof vi.fn>;
 };
 
-function emptyResult(overrides: Partial<{ rows: Record<string, unknown>[]; total_rows: number | null; total_rows_estimated: boolean }> = {}) {
+function emptyResult(
+  overrides: Partial<{
+    rows: Record<string, unknown>[];
+    total_rows: number | null;
+    total_rows_estimated: boolean;
+    total_rows_at_least: boolean;
+  }> = {}
+) {
   return {
     columns: [{ name: "id", data_type: "INT4" }, { name: "name", data_type: "TEXT" }],
     rows: [],
     row_count: 0,
     total_rows: null,
     total_rows_estimated: false,
+    total_rows_at_least: false,
     execution_time_ms: 1,
     affected_rows: null,
     ...overrides,
@@ -178,7 +186,7 @@ describe("useQueryStore — setSort action", () => {
     expect(apiMock.executeQuery).toHaveBeenCalledOnce();
     const sql = apiMock.executeQuery.mock.calls[0][0] as string;
     expect(sql).toBe(
-      `SELECT * FROM "public"."users" ORDER BY "created_at" DESC NULLS LAST LIMIT 100`
+      `SELECT * FROM "public"."users" ORDER BY "created_at" DESC LIMIT 100`
     );
   });
 
@@ -208,7 +216,7 @@ describe("useQueryStore — setSort action", () => {
     expect(apiMock.executeQuery).toHaveBeenCalled();
     const sql = apiMock.executeQuery.mock.calls[0][0] as string;
     expect(sql).toBe(
-      `SELECT * FROM "public"."users" WHERE "name"::text LIKE '%ali%' ORDER BY "created_at" ASC NULLS LAST LIMIT 100`
+      `SELECT * FROM "public"."users" WHERE "name"::text LIKE '%ali%' ORDER BY "created_at" ASC LIMIT 100`
     );
   });
 
@@ -251,7 +259,7 @@ describe("useQueryStore — fetchPreviewPage", () => {
 
     const sql = apiMock.executeQuery.mock.calls[0][0] as string;
     expect(sql).toBe(
-      `SELECT * FROM "public"."users" ORDER BY "name" ASC NULLS LAST LIMIT 25 OFFSET 50`
+      `SELECT * FROM "public"."users" ORDER BY "name" ASC LIMIT 25 OFFSET 50`
     );
   });
 
@@ -344,5 +352,226 @@ describe("useQueryStore — resetDataState", () => {
     expect(s.page).toBe(0);
     expect(s.tableContext).toBeNull();
     expect(s.result).toBeNull();
+  });
+});
+
+describe("useQueryStore — applyFilters row counting", () => {
+  beforeEach(() => {
+    useQueryStore.setState({
+      tableContext: { schema: "public", table: "users" },
+      result: emptyResult(),
+      filters: [{ id: "f1", column: "name", operator: "=", value: "alice", enabled: true }],
+    });
+  });
+
+  it("paints the rows without waiting for the count to come back", async () => {
+    const rows = emptyResult({ rows: [{ id: 1, name: "alice" }] });
+    // The count never resolves — standing in for the multi-minute count(*) on a
+    // huge table that used to keep the rows off screen for its whole duration.
+    apiMock.executeQuery
+      .mockResolvedValueOnce(rows)
+      .mockReturnValueOnce(new Promise(() => {}));
+
+    await useQueryStore.getState().applyFilters();
+
+    const s = useQueryStore.getState();
+    expect(s.result?.rows).toEqual([{ id: 1, name: "alice" }]);
+    expect(s.isExecuting).toBe(false);
+  });
+
+  it("counts against a capped subquery instead of the whole table", async () => {
+    apiMock.executeQuery.mockResolvedValue(emptyResult());
+
+    await useQueryStore.getState().applyFilters();
+
+    const countSql = apiMock.executeQuery.mock.calls[1][0] as string;
+    expect(countSql).toBe(
+      `SELECT count(*) AS total FROM (SELECT 1 FROM "public"."users" WHERE "name" = 'alice' LIMIT 100001) _ame_count`
+    );
+  });
+
+  it("patches the total in once the count lands", async () => {
+    apiMock.executeQuery
+      .mockResolvedValueOnce(emptyResult({ rows: [{ id: 1 }] }))
+      .mockResolvedValueOnce(emptyResult({ rows: [{ total: 42 }] }));
+
+    await useQueryStore.getState().applyFilters();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const s = useQueryStore.getState();
+    expect(s.result?.total_rows).toBe(42);
+    expect(s.result?.total_rows_at_least).toBe(false);
+  });
+
+  it("reports a total that overflows the cap as a floor", async () => {
+    apiMock.executeQuery
+      .mockResolvedValueOnce(emptyResult({ rows: [{ id: 1 }] }))
+      .mockResolvedValueOnce(emptyResult({ rows: [{ total: 100001 }] }));
+
+    await useQueryStore.getState().applyFilters();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const s = useQueryStore.getState();
+    expect(s.result?.total_rows).toBe(100000);
+    expect(s.result?.total_rows_at_least).toBe(true);
+  });
+
+  it("keeps the rows when the count fails outright", async () => {
+    apiMock.executeQuery
+      .mockResolvedValueOnce(emptyResult({ rows: [{ id: 1 }] }))
+      .mockRejectedValueOnce(new Error("terminating connection due to administrator command"));
+
+    await useQueryStore.getState().applyFilters();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const s = useQueryStore.getState();
+    expect(s.result?.rows).toEqual([{ id: 1 }]);
+    expect(s.error).toBeNull();
+  });
+});
+
+describe("useQueryStore — superseded responses", () => {
+  it("a slow sort landing late does not overwrite the newer sort's rows", async () => {
+    useQueryStore.setState({
+      tableContext: { schema: "public", table: "users" },
+      result: emptyResult(),
+      filters: [],
+      sort: { column: "amount", direction: "desc" } as SortSpec,
+    });
+
+    let releaseSlow: (v: unknown) => void = () => {};
+    const slow = new Promise((resolve) => {
+      releaseSlow = resolve;
+    });
+    apiMock.executeQuery.mockReturnValueOnce(slow);
+
+    // First (slow) sort is dispatched but not awaited.
+    const slowRun = useQueryStore.getState().fetchPreviewPage();
+
+    // User changes their mind: a second, fast sort takes over and paints.
+    useQueryStore.setState({ sort: { column: "created_at", direction: "desc" } as SortSpec });
+    apiMock.executeQuery.mockResolvedValueOnce(emptyResult({ rows: [{ id: "fast" }] }));
+    await useQueryStore.getState().fetchPreviewPage();
+    expect(useQueryStore.getState().result?.rows).toEqual([{ id: "fast" }]);
+
+    // Now the abandoned query finally answers.
+    releaseSlow(emptyResult({ rows: [{ id: "slow" }] }));
+    await slowRun;
+
+    expect(useQueryStore.getState().result?.rows).toEqual([{ id: "fast" }]);
+    expect(useQueryStore.getState().isExecuting).toBe(false);
+  });
+});
+
+describe("useQueryStore — count bounding and staleness", () => {
+  beforeEach(() => {
+    useQueryStore.setState({
+      tableContext: { schema: "public", table: "users" },
+      result: emptyResult(),
+      filters: [{ id: "f1", column: "name", operator: "=", value: "alice", enabled: true }],
+    });
+  });
+
+  it("gives the background count a wall-clock deadline the rows query does not get", async () => {
+    apiMock.executeQuery.mockResolvedValue(emptyResult());
+
+    await useQueryStore.getState().applyFilters();
+
+    // executeQuery(sql, limit, offset, readOnly, timeoutMs)
+    expect(apiMock.executeQuery.mock.calls[0][4]).toBeUndefined();
+    expect(apiMock.executeQuery.mock.calls[1][4]).toBe(10_000);
+  });
+
+  it("carries a capped total's floor across a sort re-fetch instead of promoting it to exact", async () => {
+    // A search left the total as a floor…
+    useQueryStore.setState({
+      filters: [],
+      sort: { column: "name", direction: "desc" } as SortSpec,
+      result: emptyResult({ total_rows: 100_000, total_rows_at_least: true }),
+    });
+    apiMock.executeQuery.mockResolvedValue(emptyResult({ rows: [{ id: 1 }] }));
+
+    await useQueryStore.getState().fetchPreviewPage();
+
+    const s = useQueryStore.getState();
+    expect(s.result?.total_rows).toBe(100_000);
+    expect(s.result?.total_rows_at_least).toBe(true);
+  });
+});
+
+describe("useQueryStore — cancellation vs server-side timeout", () => {
+  beforeEach(() => {
+    useQueryStore.setState({
+      tableContext: { schema: "public", table: "users" },
+      result: emptyResult(),
+      filters: [],
+      sort: { column: "created_at", direction: "desc" } as SortSpec,
+    });
+  });
+
+  it("stays quiet when the user pressed Stop", async () => {
+    let reject: (e: unknown) => void = () => {};
+    apiMock.executeQuery.mockReturnValueOnce(new Promise((_, r) => { reject = r; }));
+
+    const run = useQueryStore.getState().fetchPreviewPage();
+    await useQueryStore.getState().cancelQuery();
+    reject(new Error("Query error [57014]: canceling statement due to user request"));
+    await run;
+
+    expect(useQueryStore.getState().error).toBeNull();
+    expect(useQueryStore.getState().isExecuting).toBe(false);
+  });
+
+  it("still reports a statement_timeout, which carries the very same SQLSTATE", async () => {
+    apiMock.executeQuery.mockRejectedValueOnce(
+      new Error("Query error [57014]: canceling statement due to statement timeout")
+    );
+
+    await useQueryStore.getState().fetchPreviewPage();
+
+    expect(useQueryStore.getState().error).toContain("57014");
+    expect(useQueryStore.getState().isExecuting).toBe(false);
+  });
+});
+
+describe("useQueryStore — response arriving after its table is gone", () => {
+  it("clears the spinner instead of leaving it turning forever", async () => {
+    useQueryStore.setState({
+      tableContext: { schema: "public", table: "users" },
+      result: null,
+      filters: [],
+    });
+
+    let release: (v: unknown) => void = () => {};
+    apiMock.previewTable.mockReturnValueOnce(new Promise((r) => { release = r; }));
+
+    const run = useQueryStore.getState().previewTable("public", "users");
+    // Connection switch / new tab wipes the table context mid-flight.
+    useQueryStore.getState().resetDataState();
+    release(emptyResult({ rows: [{ id: 1 }] }));
+    await run;
+
+    const s = useQueryStore.getState();
+    expect(s.isExecuting).toBe(false);
+    expect(s.result).toBeNull(); // the orphaned rows are still dropped
+  });
+});
+
+describe("useQueryStore — editor auto-count", () => {
+  it("wraps arbitrary user SQL in a bounded subquery rather than counting it raw", async () => {
+    useQueryStore.setState({ tableContext: null, sql: "SELECT * FROM message" });
+    apiMock.executeQuery.mockResolvedValue(emptyResult({ rows: [{ id: 1 }] }));
+
+    await useQueryStore.getState().executeQuery();
+    await Promise.resolve();
+
+    const countSql = apiMock.executeQuery.mock.calls[1][0] as string;
+    expect(countSql).toBe(
+      `SELECT count(*) AS total FROM (SELECT 1 FROM (SELECT * FROM message) _ame_src LIMIT 100001) _ame_count`
+    );
+    expect(apiMock.executeQuery.mock.calls[1][4]).toBe(10_000);
   });
 });

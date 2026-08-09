@@ -116,7 +116,11 @@ export function ResultsToolbar() {
 
   const total = result.total_rows;
   const hasKnownTotal = typeof total === "number";
-  const totalPages = hasKnownTotal && pageSize > 0
+  // A capped count only proves "at least this many", so it can't be turned into
+  // a page count — doing so would cap paging at the counting cap. Treat it as
+  // unknown and fall back to "a full page came back, so there is probably more".
+  const atLeastTotal = result.total_rows_at_least === true;
+  const totalPages = hasKnownTotal && !atLeastTotal && pageSize > 0
     ? Math.max(1, Math.ceil(total / pageSize))
     : null;
   const hasMore = totalPages !== null
@@ -418,7 +422,7 @@ export function ResultsToolbar() {
             {hasKnownTotal
               ? t(result.total_rows_estimated ? "results.rowsOfTotalEst" : "results.rowsOfTotal", {
                   count: formatRowCount(result.row_count),
-                  total: formatRowCount(total!),
+                  total: formatRowCount(total!) + (atLeastTotal ? "+" : ""),
                 })
               : t("results.rowsShort", { count: formatRowCount(result.row_count) })}
           </span>

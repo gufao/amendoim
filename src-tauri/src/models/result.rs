@@ -8,6 +8,10 @@ pub struct QueryResult {
     pub row_count: usize,
     pub total_rows: Option<i64>,
     pub total_rows_estimated: bool,
+    /// `total_rows` is a floor, not the real total: the count was capped so it
+    /// wouldn't scan an enormous table. Display it as "N+". Only the frontend
+    /// counting paths ever set this.
+    pub total_rows_at_least: bool,
     pub execution_time_ms: u128,
     pub affected_rows: Option<u64>,
 }

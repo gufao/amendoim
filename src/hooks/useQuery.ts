@@ -57,6 +57,10 @@ export function useResultsQuery() {
   const setSelectedRowIndex = useQueryStore((s) => s.setSelectedRowIndex);
   const sort = useQueryStore((s) => s.sort);
   const setSort = useQueryStore((s) => s.setSort);
+  // The grid is its own view: in table-preview mode SqlEditor — the only other
+  // place cancelling is wired up — isn't mounted at all, so without this a
+  // slow query started from the grid could not be stopped from anywhere.
+  const cancelQuery = useQueryStore((s) => s.cancelQuery);
 
   return {
     result,
@@ -71,6 +75,7 @@ export function useResultsQuery() {
     setSelectedRowIndex,
     sort,
     setSort,
+    cancelQuery,
   };
 }
 

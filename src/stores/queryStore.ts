@@ -158,6 +158,53 @@ function isStillCurrent(
   return ctx?.schema === expectedSchema && ctx?.table === expectedTable;
 }
 
+/**
+ * Dispatch counter deciding which response is allowed to touch the store.
+ *
+ * `isStillCurrent` only rejects results from another table or connection — two
+ * queries against the *same* table both pass it, so the slower one wins simply
+ * by finishing last. Sort by a slow column, change your mind and sort by a fast
+ * one, and the grid ends up showing the first query's rows under the second
+ * query's header. Every dispatch takes the next number; a response may only
+ * land while it still holds the newest one.
+ */
+let requestSeq = 0;
+function nextRequest(): number {
+  // A new dispatch retires the previous one's cancel intent — Stop applied to
+  // the query the user was looking at, not to whatever replaced it.
+  cancelledSeq = null;
+  return ++requestSeq;
+}
+
+/**
+ * Whether `seq` is still the query the UI is waiting for. A superseded response
+ * must not write anything at all — not the rows, not the error, and not
+ * `isExecuting`, which belongs to the query that replaced it.
+ */
+function isLatestRequest(seq: number): boolean {
+  return seq === requestSeq;
+}
+
+/**
+ * Guard every table-preview response goes through. False means "write nothing".
+ *
+ * When this response is the newest one but the table it belongs to is gone
+ * (connection switch, `resetDataState`), it clears the spinner on its way out:
+ * no later response is coming, so nothing else ever would, and the grid would
+ * sit on a spinner forever.
+ */
+function claimResponse(
+  seq: number,
+  connId: string | null,
+  schema: string,
+  table: string
+): boolean {
+  if (!isLatestRequest(seq)) return false;
+  if (isStillCurrent(connId, schema, table)) return true;
+  useQueryStore.setState({ isExecuting: false });
+  return false;
+}
+
 // PostgreSQL type names returned by the backend (executor.rs pg_value_to_json
 // uses these uppercase names from sqlx's PgTypeInfo). Types where `=` is the
 // natural default. Text-like types (TEXT/VARCHAR/JSON/JSONB/etc.) keep `LIKE`.
@@ -259,6 +306,92 @@ export interface SortSpec {
   direction: "asc" | "desc";
 }
 
+/**
+ * How many rows we are willing to make Postgres actually count.
+ *
+ * `count(*)` cannot be answered from an index or an estimate — it reads every
+ * matching row. On a 900M-row table that is minutes of full scan for a number
+ * nobody reads precisely, it pins one of the five pool connections the whole
+ * time, and it is exactly the kind of query a production server kills out from
+ * under us. Counting a capped subquery lets the planner stop early; when the
+ * cap is hit we report the floor and the UI shows it as "N+".
+ */
+export const COUNT_CAP = 100_000;
+
+/**
+ * Wall-clock bound on a background count, in ms.
+ *
+ * `COUNT_CAP` bounds rows *returned*, which is not the same as rows *examined*:
+ * a selective predicate — the any-column table search is `::text LIKE '%x%'`
+ * over every column, never indexable — reads the whole table before it can know
+ * there is no hundred-thousand-and-first match. Nobody is watching this query
+ * and there is no Stop button attached to it, so it gets a real deadline. Losing
+ * the count is fine; the row counter just falls back to "N rows".
+ */
+export const COUNT_TIMEOUT_MS = 10_000;
+
+/**
+ * Wrap a row-producing query so the count it feeds can never scan more than
+ * `COUNT_CAP + 1` rows. `inner` must be a complete SELECT with no LIMIT of its
+ * own (we add one), and its projection is irrelevant — only the row count is.
+ */
+export function buildCappedCountSql(inner: string): string {
+  return `SELECT count(*) AS total FROM (${inner} LIMIT ${COUNT_CAP + 1}) _ame_count`;
+}
+
+/**
+ * Read the `total` column out of a capped-count result. Returns null when the
+ * value isn't a usable number, so callers can leave the previous total alone.
+ */
+export function readCappedCount(
+  rows: Record<string, unknown>[]
+): { total: number; atLeast: boolean } | null {
+  const raw = rows[0]?.["total"];
+  // count(*) is a bigint, which the backend may hand over as a string.
+  if (raw === null || raw === undefined) return null;
+  const text = String(raw).trim();
+  // Number("") is 0, which would read as a real count of zero rows.
+  if (text === "") return null;
+  const n = typeof raw === "number" ? raw : Number(text);
+  if (!Number.isInteger(n)) return null;
+  // The extra row we asked for is the "there is more" signal.
+  return n > COUNT_CAP ? { total: COUNT_CAP, atLeast: true } : { total: n, atLeast: false };
+}
+
+/**
+ * Whether a failed query failed because it was cancelled from the app.
+ *
+ * Postgres answers `pg_cancel_backend` with SQLSTATE 57014, which the backend
+ * puts in brackets at the front of the message. The English message text is
+ * matched too, as a fallback for servers whose errors predate that format.
+ */
+export function isCancellationError(e: unknown): boolean {
+  const s = String(e).toLowerCase();
+  return s.includes("57014") || s.includes("canceling statement");
+}
+
+/**
+ * The dispatch the user pressed Stop on, if any.
+ *
+ * The error code alone cannot answer "did the user cancel this?": Postgres
+ * reports both `pg_cancel_backend` and a `statement_timeout` expiry as 57014.
+ * Swallowing the code outright would turn a server-side timeout — likely on the
+ * kind of server that kills long queries — into an empty grid with no
+ * explanation. So a cancellation is only silent when we know we asked for it.
+ */
+let cancelledSeq: number | null = null;
+
+/**
+ * State to land on when a table-preview query rejects. A cancellation the user
+ * asked for is a normal outcome, not a failure to shout about — it must not
+ * paint a red error panel over the rows that are already on screen. Anything
+ * else, 57014 included, is still an error.
+ */
+function failureState(e: unknown, seq: number): { error: string | null; isExecuting: false } {
+  const userCancelled = seq === cancelledSeq && isCancellationError(e);
+  return { error: userCancelled ? null : String(e), isExecuting: false };
+}
+
 export function buildFilteredSql(
   schema: string,
   table: string,
@@ -278,8 +411,19 @@ export function buildFilteredSql(
 
   if (sort && sort.column) {
     const dir = sort.direction === "desc" ? "DESC" : "ASC";
-    // NULLS LAST so users sorting desc don't get a wall of NULLs on top.
-    sql += ` ORDER BY "${sort.column}" ${dir} NULLS LAST`;
+    // No explicit NULLS placement, on purpose. A plain btree index stores rows
+    // ASC NULLS LAST, so scanning it forward answers `ASC` and scanning it
+    // backward answers `DESC` (= DESC NULLS FIRST) — those are exactly
+    // Postgres' defaults, so both directions can be served by an index scan
+    // that stops as soon as LIMIT is satisfied.
+    //
+    // Spelling out `DESC NULLS LAST` (which we used to, so a descending sort
+    // wouldn't open with a wall of NULLs) asks for an ordering no ordinary
+    // index can produce. The planner then has to read and sort the whole
+    // relation before LIMIT applies: on a 900M-row table that turns a
+    // millisecond index scan into minutes of full scan, and the query gets
+    // killed before it ever returns. Cosmetic NULL placement is not worth that.
+    sql += ` ORDER BY "${sort.column}" ${dir}`;
   }
 
   sql += ` LIMIT ${limit}`;
@@ -335,11 +479,17 @@ export const useQueryStore = create<QueryState>((set, get) => ({
     const initialConnId = getActiveConnectionIdSync();
     set({ isExecuting: true, error: null, selectedRowIndex: null });
 
+    const seq = nextRequest();
     try {
       const result = await api.executeQuery(sql, state.pageSize, state.page * state.pageSize, readOnly);
-      // If the user switched connection while we were waiting, drop the result
-      // so it doesn't overwrite the new connection's empty state.
-      if (getActiveConnectionIdSync() !== initialConnId) return;
+      // Drop the result if a later query has taken over, or if the user
+      // switched connection while we were waiting — it must not overwrite the
+      // new connection's empty state.
+      if (!isLatestRequest(seq)) return;
+      if (getActiveConnectionIdSync() !== initialConnId) {
+        set({ isExecuting: false });
+        return;
+      }
       trackEvent("query_executed", { row_count: result.row_count, time_ms: result.execution_time_ms });
       set({ result, isExecuting: false, activeView: "data" });
 
@@ -356,18 +506,21 @@ export const useQueryStore = create<QueryState>((set, get) => ({
         !get().tableContext
       ) {
         const stripped = sql.replace(/;+\s*$/, "").trim();
-        const countSql = `SELECT count(*) AS total FROM (${stripped}) _ame_count`;
+        const countSql = buildCappedCountSql(`SELECT 1 FROM (${stripped}) _ame_src`);
         api
-          .executeQuery(countSql, undefined, undefined, readOnly)
+          .executeQuery(countSql, undefined, undefined, readOnly, COUNT_TIMEOUT_MS)
           .then((cr) => {
-            const raw = cr.rows[0]?.["total"];
-            const totalNum =
-              typeof raw === "number" ? raw : parseInt(String(raw ?? ""), 10);
-            if (!Number.isFinite(totalNum)) return;
+            const counted = readCappedCount(cr.rows);
+            if (!counted) return;
             set((s) => {
               if (s.result !== result) return s;
               return {
-                result: { ...s.result, total_rows: totalNum, total_rows_estimated: false },
+                result: {
+                  ...s.result,
+                  total_rows: counted.total,
+                  total_rows_estimated: false,
+                  total_rows_at_least: counted.atLeast,
+                },
               };
             });
           })
@@ -377,14 +530,17 @@ export const useQueryStore = create<QueryState>((set, get) => ({
           });
       }
     } catch (e) {
-      if (getActiveConnectionIdSync() !== initialConnId) return;
-      const errorStr = String(e);
-      const isCancelled = errorStr.includes("57014") || errorStr.toLowerCase().includes("cancel");
+      if (!isLatestRequest(seq)) return;
+      if (getActiveConnectionIdSync() !== initialConnId) {
+        set({ isExecuting: false });
+        return;
+      }
+      const isCancelled = isCancellationError(e);
       if (!isCancelled) {
         trackEvent("query_error");
       }
       set({
-        error: isCancelled ? null : errorStr,
+        error: isCancelled ? null : String(e),
         isExecuting: false,
       });
     }
@@ -392,6 +548,10 @@ export const useQueryStore = create<QueryState>((set, get) => ({
 
   cancelQuery: async () => {
     if (!get().isExecuting) return;
+    // Record which dispatch this Stop applies to, so the 57014 it provokes is
+    // recognised as ours and swallowed — and so a 57014 we did *not* ask for
+    // (a server-side statement_timeout reports the same code) still surfaces.
+    cancelledSeq = requestSeq;
     try {
       await api.cancelQuery();
     } catch (e) {
@@ -435,14 +595,16 @@ export const useQueryStore = create<QueryState>((set, get) => ({
       return;
     }
 
+    const seq = nextRequest();
     try {
       const result = await api.previewTable(schema, table, initialPageSize, initialPage * initialPageSize);
-      // Drop result if user switched connection or table while we were waiting.
-      if (!isStillCurrent(connId, schema, table)) return;
+      // Drop the result if it was superseded, or if the user switched
+      // connection or table while we were waiting.
+      if (!claimResponse(seq, connId, schema, table)) return;
       set({ result, isExecuting: false });
     } catch (e) {
-      if (!isStillCurrent(connId, schema, table)) return;
-      set({ error: String(e), isExecuting: false });
+      if (!claimResponse(seq, connId, schema, table)) return;
+      set(failureState(e, seq));
     }
   },
 
@@ -460,16 +622,23 @@ export const useQueryStore = create<QueryState>((set, get) => ({
       const sql = buildFilteredSql(schema, table, [], state.pageSize, [], offset, state.sort);
       const priorTotal = state.result?.total_rows ?? null;
       const priorEstimated = state.result?.total_rows_estimated ?? false;
+      // Carried too, or a capped total silently promotes itself to an exact one:
+      // search a table (capped count -> "100.000+"), clear the search, and the
+      // floor would come back as a confident exact total that also re-enables
+      // page-count arithmetic on a number that isn't the total.
+      const priorAtLeast = state.result?.total_rows_at_least ?? false;
       set({ sql, isExecuting: true, error: null, selectedRowIndex: null });
+      const sortSeq = nextRequest();
       try {
         const result = await api.executeQuery(sql, undefined, undefined);
-        if (!isStillCurrent(initialConnId, schema, table)) return;
+        if (!claimResponse(sortSeq, initialConnId, schema, table)) return;
         result.total_rows = priorTotal;
         result.total_rows_estimated = priorEstimated;
+        result.total_rows_at_least = priorAtLeast;
         set({ result, isExecuting: false });
       } catch (e) {
-        if (!isStillCurrent(initialConnId, schema, table)) return;
-        set({ error: String(e), isExecuting: false });
+        if (!claimResponse(sortSeq, initialConnId, schema, table)) return;
+        set(failureState(e, sortSeq));
       }
       return;
     }
@@ -480,13 +649,14 @@ export const useQueryStore = create<QueryState>((set, get) => ({
       selectedRowIndex: null,
       sql: `SELECT * FROM "${schema}"."${table}" LIMIT ${state.pageSize} OFFSET ${offset}`,
     });
+    const seq = nextRequest();
     try {
       const result = await api.previewTable(schema, table, state.pageSize, offset);
-      if (!isStillCurrent(initialConnId, schema, table)) return;
+      if (!claimResponse(seq, initialConnId, schema, table)) return;
       set({ result, isExecuting: false });
     } catch (e) {
-      if (!isStillCurrent(initialConnId, schema, table)) return;
-      set({ error: String(e), isExecuting: false });
+      if (!claimResponse(seq, initialConnId, schema, table)) return;
+      set(failureState(e, seq));
     }
   },
 
@@ -552,21 +722,47 @@ export const useQueryStore = create<QueryState>((set, get) => ({
 
     set({ sql, page, isExecuting: true, error: null, selectedRowIndex: null });
 
+    const seq = nextRequest();
     try {
       const result = await api.executeQuery(sql, undefined, undefined);
-      if (!isStillCurrent(initialConnId, schema, table)) return;
-      const clauses = activeFilters.map((f) => buildFilterClause(f, allColumns));
-      const countSql = `SELECT count(*) as total FROM "${schema}"."${table}" WHERE ${clauses.join(" AND ")}`;
-      const countResult = await api.executeQuery(countSql, undefined, undefined);
-      if (!isStillCurrent(initialConnId, schema, table)) return;
-      const total = countResult.rows[0]?.["total"];
-      result.total_rows = typeof total === "number" ? total : null;
-      result.total_rows_estimated = false;
-
+      if (!claimResponse(seq, initialConnId, schema, table)) return;
+      // Show the page the moment it arrives. The count used to be awaited right
+      // here, which meant a filtered table only appeared once Postgres had
+      // finished counting every match — minutes on a large table — and a count
+      // that failed or got killed threw away rows we already had in hand.
       set({ result, isExecuting: false });
+
+      const clauses = activeFilters.map((f) => buildFilterClause(f, allColumns));
+      const countSql = buildCappedCountSql(
+        `SELECT 1 FROM "${schema}"."${table}" WHERE ${clauses.join(" AND ")}`
+      );
+      api
+        .executeQuery(countSql, undefined, undefined, undefined, COUNT_TIMEOUT_MS)
+        .then((countResult) => {
+          if (!isStillCurrent(initialConnId, schema, table)) return;
+          const counted = readCappedCount(countResult.rows);
+          if (!counted) return;
+          set((s) => {
+            // Only patch the very result this count belongs to; anything newer
+            // wins.
+            if (s.result !== result) return s;
+            return {
+              result: {
+                ...s.result,
+                total_rows: counted.total,
+                total_rows_estimated: false,
+                total_rows_at_least: counted.atLeast,
+              },
+            };
+          });
+        })
+        .catch(() => {
+          // Silent: the rows are already on screen, and a missing total just
+          // falls back to the "N rows" display.
+        });
     } catch (e) {
-      if (!isStillCurrent(initialConnId, schema, table)) return;
-      set({ error: String(e), isExecuting: false });
+      if (!claimResponse(seq, initialConnId, schema, table)) return;
+      set(failureState(e, seq));
     }
   },
 

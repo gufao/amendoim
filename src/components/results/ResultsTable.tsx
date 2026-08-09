@@ -7,7 +7,7 @@ import {
   type ColumnDef,
 } from "@tanstack/react-table";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ArrowUpDown, ArrowUp, ArrowDown, TableProperties, Loader2, Check } from "lucide-react";
+import { ArrowUpDown, ArrowUp, ArrowDown, TableProperties, Loader2, Check, Square } from "lucide-react";
 import { writeText as clipboardWriteText } from "@tauri-apps/plugin-clipboard-manager";
 import { useResultsQuery } from "../../hooks/useQuery";
 import { useSchemaStore } from "../../stores/schemaStore";
@@ -28,6 +28,35 @@ function tsvEscape(s: string): string {
 
 const ROW_HEIGHT = 30;
 
+/**
+ * Stop button for a query the grid started. The editor has one; the grid did
+ * not, which left a table preview that turned into a multi-minute scan with no
+ * way out — switching table or connection only makes the frontend ignore the
+ * result, the server keeps working on it.
+ */
+function CancelQueryButton({
+  onCancel,
+  label,
+}: {
+  onCancel: () => void | Promise<void>;
+  label: string;
+}) {
+  const [cancelling, setCancelling] = useState(false);
+  return (
+    <button
+      onClick={() => {
+        setCancelling(true);
+        Promise.resolve(onCancel()).finally(() => setCancelling(false));
+      }}
+      disabled={cancelling}
+      className="flex items-center gap-1 px-2 py-0.5 rounded-md border border-border text-[11px] text-text-muted hover:bg-bg-hover hover:text-text-secondary disabled:opacity-50 transition-colors"
+    >
+      <Square size={9} />
+      {label}
+    </button>
+  );
+}
+
 export function ResultsTable() {
   const {
     result,
@@ -42,6 +71,7 @@ export function ResultsTable() {
     setSelectedRowIndex,
     sort,
     setSort,
+    cancelQuery,
   } = useResultsQuery();
   const t = useT();
   const sorting: SortingState = useMemo(
@@ -344,6 +374,10 @@ export function ResultsTable() {
           <div className="flex flex-col items-center gap-3 animate-fade-in">
             <div className="w-6 h-6 border-2 border-accent/30 border-t-accent rounded-full animate-spin" />
             <span className="text-xs text-text-muted">{t("results.executing")}</span>
+            {/* Opening a large table is the slowest thing the grid does and the
+                one state with nothing else on screen — it needs the way out
+                most, not least. */}
+            <CancelQueryButton onCancel={cancelQuery} label={t("editor.stop")} />
           </div>
         </div>
       );
@@ -438,6 +472,7 @@ export function ResultsTable() {
                 <div className="flex items-center gap-2 text-xs text-text-muted">
                   <Loader2 size={14} className="animate-spin text-accent" />
                   {t("results.executing")}
+                  <CancelQueryButton onCancel={cancelQuery} label={t("editor.stop")} />
                 </div>
               </div>
             )}

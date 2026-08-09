@@ -6,8 +6,16 @@ use tokio::sync::Mutex;
 
 use crate::models::result::{ColumnMeta, QueryResult};
 
-/// Maps connection_id -> PostgreSQL backend PID for active queries
-pub type ActiveQueryPids = Arc<Mutex<HashMap<String, i32>>>;
+/// Maps connection_id -> the PostgreSQL backend PIDs currently running a query
+/// for that connection.
+///
+/// A list, not a single slot. The UI runs a best-effort row count after the
+/// rows it belongs to have already arrived, so a new dispatch — a page change, a
+/// different table — routinely starts while the previous one's count is still
+/// running. With one slot per connection, whichever of the two finished first
+/// erased the registration of the other, and cancelling then silently did
+/// nothing to a query the user was still waiting on.
+pub type ActiveQueryPids = Arc<Mutex<HashMap<String, Vec<i32>>>>;
 
 pub fn create_active_query_pids() -> ActiveQueryPids {
     Arc::new(Mutex::new(HashMap::new()))
@@ -21,6 +29,18 @@ pub fn create_active_query_pids() -> ActiveQueryPids {
 /// write without a single blocked keyword appearing. Postgres knows what writes
 /// and we don't, so let it be the authority; `is_auto_runnable` stays only as a
 /// cheap pre-filter that decides whether to *ask* the user.
+///
+/// `timeout_ms`: cap the query with `statement_timeout`. For queries the user
+/// started, leave this off — they chose to wait, and they can press Stop. It is
+/// for work the app decided to do on its own, like the background row count,
+/// where nobody is watching and there is no affordance to cancel. A row `LIMIT`
+/// is not a substitute: it bounds rows returned, not rows examined, so a
+/// selective predicate over a huge table still scans the whole thing.
+// Eight positional parameters, three of them Option/bool, is past the point
+// where the call site reads clearly — `(.., false, None)` says nothing. Folding
+// them into an options struct is the real fix and is a refactor of its own,
+// separate from the bug this timeout was added for.
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_query(
     pool: &PgPool,
     sql: &str,
@@ -29,6 +49,7 @@ pub async fn execute_query(
     active_pids: &ActiveQueryPids,
     connection_id: &str,
     read_only: bool,
+    timeout_ms: Option<i64>,
 ) -> Result<QueryResult, String> {
     let start = Instant::now();
 
@@ -46,29 +67,100 @@ pub async fn execute_query(
         .await
         .map_err(|e| format!("Failed to get backend PID: {}", e))?;
 
-    active_pids.lock().await.insert(connection_id.to_string(), pid);
+    register_pid(active_pids, connection_id, pid).await;
 
-    if read_only {
+    // Bind the value rather than interpolating it: SET does not take
+    // parameters, so this goes through set_config(), which does.
+    let timeout_error = match timeout_ms {
+        Some(ms) => sqlx::query("SELECT set_config('statement_timeout', $1::text, false)")
+            .bind(ms)
+            .execute(&mut *conn)
+            .await
+            .err()
+            .map(|e| format!("Failed to set statement timeout: {}", e)),
+        None => None,
+    };
+
+    // Held rather than `?`-returned so that the deregistration below runs on
+    // every exit path. An early return here used to leak this PID into the
+    // registry forever.
+    let begin_error = if read_only {
         sqlx::query("BEGIN READ ONLY")
             .execute(&mut *conn)
             .await
-            .map_err(|e| format!("Failed to open read-only transaction: {}", e))?;
-    }
+            .err()
+            .map(|e| format!("Failed to open read-only transaction: {}", e))
+    } else {
+        None
+    };
 
-    let result = execute_query_inner(&mut *conn, sql, limit, offset, start).await;
+    let result = match timeout_error.or(begin_error) {
+        Some(e) => Err(e),
+        None => execute_query_inner(&mut conn, sql, limit, offset, start).await,
+    };
 
     if read_only {
         // Roll back rather than commit: a read-only transaction has nothing to
         // persist, and this way nothing survives even if something did slip
         // past Postgres' own check. The connection goes back to the pool, so
-        // this must run whether the query succeeded or failed.
+        // this must run whether the query succeeded or failed — and it is a
+        // harmless no-op warning if BEGIN itself never landed.
         let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
     }
 
-    // Always clean up PID, even on error
-    active_pids.lock().await.remove(connection_id);
+    if timeout_ms.is_some() {
+        // The connection goes back to the pool, so the timeout must not ride
+        // along with it onto somebody else's query. RESET after the ROLLBACK:
+        // a SET inside an aborted transaction would be undone by it.
+        let _ = sqlx::query("RESET statement_timeout")
+            .execute(&mut *conn)
+            .await;
+    }
+
+    // Always deregister, even on error.
+    deregister_pid(active_pids, connection_id, pid).await;
 
     result
+}
+
+async fn register_pid(active_pids: &ActiveQueryPids, connection_id: &str, pid: i32) {
+    active_pids
+        .lock()
+        .await
+        .entry(connection_id.to_string())
+        .or_default()
+        .push(pid);
+}
+
+/// Remove only *our* PID. Removing the connection's whole entry would deregister
+/// queries that are still running — the row count and the query whose rows are
+/// being displayed overlap routinely — and cancelling would then silently do
+/// nothing to a query the user is still waiting on.
+async fn deregister_pid(active_pids: &ActiveQueryPids, connection_id: &str, pid: i32) {
+    let mut registry = active_pids.lock().await;
+    if let Some(list) = registry.get_mut(connection_id) {
+        if let Some(i) = list.iter().position(|p| *p == pid) {
+            list.remove(i);
+        }
+        if list.is_empty() {
+            registry.remove(connection_id);
+        }
+    }
+}
+
+/// Render a sqlx error for the UI, keeping the SQLSTATE when Postgres gave us
+/// one. sqlx's `Display` prints only the server's message text, and that text
+/// is localized (`lc_messages`), so matching on it — as the frontend must, to
+/// tell "the user cancelled" apart from a real failure — is unreliable on any
+/// server that isn't running in English. The five-character code is not.
+fn db_error_message(e: &sqlx::Error) -> String {
+    match e.as_database_error() {
+        Some(db) => match db.code() {
+            Some(code) => format!("Query error [{}]: {}", code, db.message()),
+            None => format!("Query error: {}", db.message()),
+        },
+        None => format!("Query error: {}", e),
+    }
 }
 
 async fn execute_query_inner(
@@ -110,7 +202,7 @@ async fn execute_query_inner(
         let rows = sqlx::query(&final_sql)
             .fetch_all(&mut *conn)
             .await
-            .map_err(|e| format!("Query error: {}", e))?;
+            .map_err(|e| db_error_message(&e))?;
 
         let execution_time_ms = start.elapsed().as_millis();
 
@@ -146,6 +238,7 @@ async fn execute_query_inner(
             row_count,
             total_rows: None,
             total_rows_estimated: false,
+            total_rows_at_least: false,
             execution_time_ms,
             affected_rows: None,
         })
@@ -161,7 +254,7 @@ async fn execute_query_inner(
             let result = sqlx::query(stmt)
                 .execute(&mut *conn)
                 .await
-                .map_err(|e| format!("Query error: {}", e))?;
+                .map_err(|e| db_error_message(&e))?;
             total_affected += result.rows_affected();
         }
 
@@ -173,6 +266,7 @@ async fn execute_query_inner(
             row_count: 0,
             total_rows: None,
             total_rows_estimated: false,
+            total_rows_at_least: false,
             execution_time_ms,
             affected_rows: Some(total_affected),
         })
@@ -184,18 +278,45 @@ pub async fn cancel_query(
     active_pids: &ActiveQueryPids,
     connection_id: &str,
 ) -> Result<(), String> {
-    let pid = {
-        let pids = active_pids.lock().await;
-        pids.get(connection_id).copied()
+    let pids: Vec<i32> = {
+        let registry = active_pids.lock().await;
+        registry.get(connection_id).cloned().unwrap_or_default()
     };
 
-    let pid = pid.ok_or("No active query to cancel")?;
+    if pids.is_empty() {
+        return Err("No active query to cancel".into());
+    }
 
-    sqlx::query("SELECT pg_cancel_backend($1)")
-        .bind(pid)
-        .execute(pool)
+    // One connection for the whole batch. Cancelling has to compete for the
+    // same pool as the queries it is cancelling, so acquiring per PID would
+    // multiply the worst case by the number of PIDs — exactly when the pool is
+    // busy and the user most wants out.
+    let mut conn = pool
+        .acquire()
         .await
-        .map_err(|e| format!("Failed to cancel query: {}", e))?;
+        .map_err(|e| format!("Failed to acquire connection to cancel: {}", e))?;
+
+    // Cancel everything in flight on this connection: "stop" means the rows and
+    // the row count the user is waiting on, not whichever one we registered
+    // last. Note this also aborts an overlapping CSV export or pending-changes
+    // UPDATE on the same connection; both fail safely.
+    //
+    // Keep going after a failure. Giving up on the first one would leave the
+    // rest running, which is the whole thing this is meant to prevent.
+    let mut failures: Vec<String> = Vec::new();
+    for pid in &pids {
+        if let Err(e) = sqlx::query("SELECT pg_cancel_backend($1)")
+            .bind(pid)
+            .execute(&mut *conn)
+            .await
+        {
+            failures.push(e.to_string());
+        }
+    }
+
+    if failures.len() == pids.len() {
+        return Err(format!("Failed to cancel query: {}", failures.join("; ")));
+    }
 
     Ok(())
 }
@@ -553,7 +674,10 @@ fn pg_value_to_json(row: &sqlx::postgres::PgRow, ordinal: usize, type_name: &str
 
 #[cfg(test)]
 mod tests {
-    use super::{is_auto_runnable, split_sql_statements, strip_leading_ws_and_comments};
+    use super::{
+        create_active_query_pids, deregister_pid, is_auto_runnable, register_pid,
+        split_sql_statements, strip_leading_ws_and_comments,
+    };
 
     fn classify_is_select(sql: &str) -> bool {
         let body = strip_leading_ws_and_comments(sql).to_uppercase();
@@ -787,6 +911,7 @@ mod tests {
             &pids,
             "test-conn",
             true,
+            None,
         )
         .await
         .expect_err("setval must be rejected in a read-only transaction");
@@ -810,6 +935,7 @@ mod tests {
             &pids,
             "test-conn",
             true,
+            None,
         )
         .await
         .expect_err("SELECT INTO must be rejected");
@@ -818,7 +944,7 @@ mod tests {
         // A plain read still works, and the connection is usable afterwards —
         // i.e. the ROLLBACK really closed the transaction before the connection
         // went back to the pool.
-        let ok = super::execute_query(&pool, "SELECT 1 AS n", None, None, &pids, "test-conn", true)
+        let ok = super::execute_query(&pool, "SELECT 1 AS n", None, None, &pids, "test-conn", true, None)
             .await
             .expect("plain read must succeed under read-only");
         assert_eq!(ok.row_count, 1);
@@ -827,6 +953,58 @@ mod tests {
             .execute(&pool)
             .await
             .ok();
+    }
+
+    /// The row count and the query whose rows are on screen run concurrently on
+    /// the same connection. With a single PID slot per connection, the count
+    /// finishing deregistered a query that was still running, and Stop then had
+    /// nothing to cancel.
+    #[tokio::test]
+    async fn a_finishing_query_does_not_deregister_one_still_running() {
+        let pids = create_active_query_pids();
+
+        register_pid(&pids, "conn-1", 100).await; // page of rows
+        register_pid(&pids, "conn-1", 200).await; // its row count
+        deregister_pid(&pids, "conn-1", 200).await; // the count comes back first
+
+        assert_eq!(
+            pids.lock().await.get("conn-1"),
+            Some(&vec![100]),
+            "the query still running must stay cancellable"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_entry_is_dropped_once_nothing_is_running() {
+        let pids = create_active_query_pids();
+
+        register_pid(&pids, "conn-1", 100).await;
+        deregister_pid(&pids, "conn-1", 100).await;
+
+        assert!(pids.lock().await.get("conn-1").is_none());
+    }
+
+    #[tokio::test]
+    async fn connections_do_not_deregister_each_other() {
+        let pids = create_active_query_pids();
+
+        register_pid(&pids, "conn-1", 100).await;
+        register_pid(&pids, "conn-2", 100).await; // same PID number, other server
+        deregister_pid(&pids, "conn-1", 100).await;
+
+        assert!(pids.lock().await.get("conn-1").is_none());
+        assert_eq!(pids.lock().await.get("conn-2"), Some(&vec![100]));
+    }
+
+    #[tokio::test]
+    async fn deregistering_an_unknown_pid_is_a_no_op() {
+        let pids = create_active_query_pids();
+
+        register_pid(&pids, "conn-1", 100).await;
+        deregister_pid(&pids, "conn-1", 999).await;
+        deregister_pid(&pids, "conn-unknown", 100).await;
+
+        assert_eq!(pids.lock().await.get("conn-1"), Some(&vec![100]));
     }
 
     #[test]
